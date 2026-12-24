@@ -32,31 +32,31 @@ impl From<ChromiumTarget> for ChromiumBrowser {
 )]
 struct Cli {
     /// URL to extract cookies for (must include protocol)
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     url: String,
 
     /// Browser backends to try (comma-separated: chrome,edge,firefox,safari)
-    #[arg(long, value_delimiter = ',')]
-    browsers: Option<Vec<String>>,
+    #[arg(long, value_delimiter = ',', value_parser = parse_browser)]
+    browsers: Option<Vec<BrowserName>>,
 
-    /// Cookie retrieval mode
-    #[arg(long, default_value = "merge")]
-    mode: String,
+    /// Cookie retrieval mode: merge or first [default: SWEET_COOKIE_MODE, or merge]
+    #[arg(long, value_parser = parse_mode)]
+    mode: Option<CookieMode>,
 
     /// Output as Cookie header string instead of JSON
     #[arg(long)]
     header: bool,
 
     /// Chrome profile name or path. Repeat to read multiple profiles
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     chrome_profile: Vec<String>,
 
     /// Edge profile name or path. Repeat to read multiple profiles
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     edge_profile: Vec<String>,
 
     /// Firefox profile name or path. Repeat to read multiple profiles
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     firefox_profile: Vec<String>,
 
     /// Read all discovered profiles for selected Chrome, Edge, and Firefox backends
@@ -68,15 +68,15 @@ struct Cli {
     chromium_browser: Option<ChromiumTarget>,
 
     /// Safari cookies file path. Repeat to read multiple files
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     safari_cookies_file: Vec<String>,
 
     /// Allowlist of cookie names (comma-separated)
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', value_parser = non_blank)]
     names: Option<Vec<String>>,
 
     /// Additional origins (comma-separated)
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', value_parser = non_blank)]
     origins: Option<Vec<String>>,
 
     /// Include expired cookies
@@ -88,23 +88,30 @@ struct Cli {
     timeout_ms: Option<u64>,
 
     /// Inline cookies JSON string
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     inline_json: Option<String>,
 
     /// Inline cookies base64 string
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     inline_base64: Option<String>,
 
     /// Inline cookies file path
-    #[arg(long)]
+    #[arg(long, value_parser = non_blank)]
     inline_file: Option<String>,
 
     /// Dedupe cookies by name in header output
     #[arg(long)]
     dedupe_by_name: bool,
 
-    /// Sort cookies by name in header output
-    #[arg(long, default_value = "true")]
+    /// Sort cookies by name in header output. Turn off with --sort=false
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value = "true",
+        default_missing_value = "true"
+    )]
     sort: bool,
 
     /// Enable debug output
@@ -112,26 +119,34 @@ struct Cli {
     debug: bool,
 }
 
+fn non_blank(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() {
+        return Err("the value is blank");
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_browser(value: &str) -> Result<BrowserName, &'static str> {
+    BrowserName::from_str_loose(value).ok_or("expected chrome, edge, firefox or safari")
+}
+
+fn parse_mode(value: &str) -> Result<CookieMode, &'static str> {
+    match value.to_lowercase().as_str() {
+        "merge" => Ok(CookieMode::Merge),
+        "first" => Ok(CookieMode::First),
+        _ => Err("expected merge or first"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
-    let browsers: Option<Vec<BrowserName>> = cli.browsers.map(|b| {
-        b.iter()
-            .filter_map(|s| BrowserName::from_str_loose(s))
-            .collect()
-    });
-
-    let mode = match cli.mode.to_lowercase().as_str() {
-        "first" => Some(CookieMode::First),
-        _ => Some(CookieMode::Merge),
-    };
-
     let mut options = GetCookiesOptions::new(&cli.url);
-    if let Some(b) = browsers {
+    if let Some(b) = cli.browsers {
         options = options.browsers(b);
     }
-    if let Some(m) = mode {
+    if let Some(m) = cli.mode {
         options = options.mode(m);
     }
     if let Some(profiles) = cli_profiles(cli.all_profiles, cli.chrome_profile) {
@@ -176,7 +191,7 @@ async fn main() {
 
     let result = cookie_scoop::get_cookies(options).await;
 
-    if cli.debug {
+    if cli.debug || cli.header {
         for warning in &result.warnings {
             eprintln!("warning: {warning}");
         }
@@ -213,5 +228,64 @@ fn cli_profiles(all: bool, names: Vec<String>) -> Option<ProfileSelection> {
         None
     } else {
         Some(ProfileSelection::Selected(names))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(
+            ["cookie-scoop", "--url", "https://example.test"]
+                .iter()
+                .chain(arguments),
+        )
+    }
+
+    #[test]
+    fn sorting_can_be_turned_off() {
+        assert!(parse(&[]).unwrap().sort);
+        assert!(parse(&["--sort"]).unwrap().sort);
+        assert!(!parse(&["--sort=false"]).unwrap().sort);
+    }
+
+    #[test]
+    fn refuses_unknown_browsers_and_modes() {
+        assert!(parse(&["--browsers", "Chrome, firefox"]).is_ok());
+        assert!(parse(&["--mode", "First"]).is_ok());
+        assert!(parse(&[]).unwrap().mode.is_none());
+        for arguments in [["--browsers", "chrome,opera"], ["--mode", "frist"]] {
+            assert!(parse(&arguments).is_err(), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_blank_values() {
+        for option in [
+            "--url",
+            "--browsers",
+            "--mode",
+            "--chrome-profile",
+            "--edge-profile",
+            "--firefox-profile",
+            "--safari-cookies-file",
+            "--names",
+            "--origins",
+            "--inline-json",
+            "--inline-base64",
+            "--inline-file",
+        ] {
+            for value in ["", " "] {
+                let arguments = [format!("{option}={value}")];
+                let result = if option == "--url" {
+                    Cli::try_parse_from(["cookie-scoop", &arguments[0]])
+                } else {
+                    parse(&[&arguments[0]])
+                };
+                assert!(result.is_err(), "{option} {value:?}");
+            }
+        }
+        assert!(parse(&["--names", "session,,csrf"]).is_err());
     }
 }

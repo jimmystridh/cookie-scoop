@@ -11,6 +11,8 @@
 - Warn when a Linux keyring answers without a password.
 - Refuse foreign and truncated Safari cookie files as a whole, count malformed records in a warning, and report a Safari store that macOS does not let the program open. ([Safari parser](https://github.com/steipete/SweetCookieKit/pull/11))
 - Accept inline cookies with a fractional `expires` or another spelling of `sameSite`, and count malformed ones in a warning.
+- CLI: refuse blank values, empty list entries, unknown browsers and unknown modes. ([Blank filters](https://github.com/steipete/sweet-cookie/pull/85), [empty selections](https://github.com/steipete/SweetCookieKit/pull/55))
+- CLI: use `SWEET_COOKIE_MODE` when `--mode` is not given, print warnings to stderr with `--header`, and turn sorting off with `--sort=false`.
 
 ### Changes for JSON consumers
 

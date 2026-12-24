@@ -125,6 +125,9 @@ cookie-scoop --url https://example.com --browsers chrome,firefox
 # Cookie header string
 cookie-scoop --url https://example.com --header --browsers chrome
 
+# Cookie header string in the order the cookies were read
+cookie-scoop --url https://example.com --header --sort=false --browsers chrome
+
 # Specific profile
 cookie-scoop --url https://example.com --browsers chrome --chrome-profile "Profile 1"
 
@@ -144,6 +147,8 @@ cookie-scoop --url https://example.com --include-expired
 # First-match mode
 cookie-scoop --url https://example.com --mode first
 ```
+
+Blank values, unknown browsers and unknown modes are refused. JSON output contains the warnings; with `--header` they go to stderr.
 
 ## Supported browsers and platforms
 
