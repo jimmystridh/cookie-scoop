@@ -14,6 +14,10 @@
 - CLI: refuse blank values, empty list entries, unknown browsers and unknown modes. ([Blank filters](https://github.com/steipete/sweet-cookie/pull/85), [empty selections](https://github.com/steipete/SweetCookieKit/pull/55))
 - CLI: use `SWEET_COOKIE_MODE` when `--mode` is not given, print warnings to stderr with `--header`, and turn sorting off with `--sort=false`.
 
+### Security
+
+- Update the bundled SQLite (`rusqlite` 0.44), which fixes RUSTSEC-2026-0459. This needs Rust 1.89 or later.
+
 ### Changes for JSON consumers
 
 - `source.store_id` is now written as `source.storeId`, as sweet-cookie does. Both spellings are read.

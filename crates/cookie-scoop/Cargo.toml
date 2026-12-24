@@ -2,6 +2,7 @@
 name = "cookie-scoop"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Extract browser cookies from Chrome, Edge, Firefox, and Safari. Reads cookie databases directly with decryption support for macOS Keychain, Linux keyring, and Windows DPAPI."
 license = "MIT"
 repository = "https://github.com/jimmystridh/cookie-scoop"
@@ -14,7 +15,7 @@ categories = ["authentication", "web-programming"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 aes-gcm = "0.10"
