@@ -301,3 +301,57 @@ async fn chromium_verifies_host_binding_and_scope_across_many_origins() {
     assert_eq!(child.cookies.len(), 1);
     assert_eq!(child.cookies[0].host_only, Some(false));
 }
+
+#[tokio::test]
+async fn a_malformed_row_costs_only_its_own_cookie() {
+    let scratch = tempfile::tempdir().unwrap();
+    let firefox_path = scratch.path().join("cookies.sqlite");
+    let firefox = firefox_database(&firefox_path, 15);
+    insert_firefox_cookie(&firefox, "good", "example.test", 2_500_000_000, "", false);
+    insert_firefox_cookie(&firefox, "odd", "example.test", 2_600_000_000, "", false);
+    firefox
+        .execute(
+            "UPDATE moz_cookies SET value = x'ff00' WHERE name = 'odd'",
+            [],
+        )
+        .unwrap();
+    drop(firefox);
+    let result = get_cookies(firefox_options("https://example.test", &firefox_path)).await;
+    assert_eq!(result.cookies.len(), 1, "{:?}", result.warnings);
+    assert_eq!(result.cookies[0].name, "good");
+    assert_eq!(
+        result.warnings,
+        ["1 malformed Firefox cookie row(s) were skipped."]
+    );
+
+    let chromium_path = scratch.path().join("Cookies");
+    let chromium = Connection::open(&chromium_path).unwrap();
+    chromium
+        .execute_batch(
+            "CREATE TABLE cookies (
+                name TEXT, value TEXT, host_key TEXT, path TEXT, expires_utc INTEGER,
+                samesite INTEGER, encrypted_value BLOB, is_secure INTEGER, is_httponly INTEGER
+             );
+             INSERT INTO cookies VALUES
+                ('odd', 'fixture', 'example.test', '/', 'never', 0, x'', 0, 0),
+                ('good', 'fixture', 'example.test', '/', 0, 0, x'', 0, 0);",
+        )
+        .unwrap();
+    drop(chromium);
+    let result = get_cookies_from_chrome_sqlite_db(
+        chromium_path.to_str().unwrap(),
+        None,
+        false,
+        &["https://example.test/".to_owned()],
+        None,
+        Box::new(|_, _| unreachable!("no value is encrypted")),
+        BrowserName::Chrome,
+    )
+    .await;
+    assert_eq!(result.cookies.len(), 1, "{:?}", result.warnings);
+    assert_eq!(result.cookies[0].name, "good");
+    assert_eq!(
+        result.warnings,
+        ["1 malformed Chromium cookie row(s) were skipped."]
+    );
+}

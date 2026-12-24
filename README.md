@@ -168,7 +168,9 @@ Safari requires Full Disk Access on macOS.
 
 ### Implementation notes
 
-- **Cookie DB copying** — the Chromium/Firefox SQLite databases are copied to a temp directory (along with `-wal` and `-shm` sidecars) before reading, avoiding locks from running browsers. Temp files are cleaned up automatically via `tempfile::TempDir` RAII.
+- **Cookie DB copying** — the Chromium/Firefox SQLite databases are copied to a temp directory (along with `-wal` and `-shm` sidecars) before reading, avoiding locks from running browsers. A database whose existing `-wal` file cannot be copied is reported as unreadable, because its newest cookies would be missing. Temp files are cleaned up automatically via `tempfile::TempDir` RAII.
+- **Password requests** — the Keychain, keyring or DPAPI is asked only after a matching cookie turns out to need it. If that fails, cookies that need no password are still returned.
+- **macOS `v11` values** — Chrome writes these in non-default user data directories. They use the same password as `v10` values but another PBKDF2 salt.
 - **Chromium host verification** — schema 24+ binds encrypted cookie values to the stored host key. cookie-scoop verifies that binding before returning a decrypted value and reports unreadable `v20` App-Bound cookies in warnings.
 - **GNOME keyring v2 schema** — modern Chrome stores the safe storage password under the `application=chrome` attribute rather than the legacy `service`/`account` attributes. cookie-scoop tries the v2 schema first, falling back to v1.
 - **Cookie scope** — JSON preserves `hostOnly` when available. Host-only cookies match an exact hostname. Domain cookies may also match its subdomains. Deduplication includes cookie scope and keeps records from separately selected profiles within each browser.

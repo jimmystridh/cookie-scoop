@@ -64,7 +64,18 @@ pub async fn get_cookies_from_safari(
             }
         };
 
-        let parsed = decode_binary_cookies(&data);
+        let Some((parsed, malformed)) = decode_binary_cookies(&data) else {
+            warnings.push("Failed to read Safari cookies: the file is malformed".to_string());
+            return GetCookiesResult {
+                cookies: vec![],
+                warnings,
+            };
+        };
+        if malformed != 0 {
+            warnings.push(format!(
+                "{malformed} malformed Safari cookie record(s) were skipped."
+            ));
+        }
         let mut cookies = Vec::new();
         for cookie in parsed {
             if cookie.name.is_empty() {
@@ -115,28 +126,32 @@ fn resolve_safari_binary_cookies_path() -> Option<String> {
         home.join("Library/Cookies/Cookies.binarycookies"),
         home.join("Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"),
     ];
-    for candidate in &candidates {
-        if candidate.exists() {
-            return Some(candidate.to_string_lossy().to_string());
-        }
-    }
-    None
+    candidates
+        .iter()
+        .find(|candidate| candidate.exists())
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.try_exists().is_err())
+        })
+        .map(|candidate| candidate.to_string_lossy().to_string())
 }
 
+/// The cookies and the number of malformed records, or `None` for a foreign or truncated file.
 #[cfg(any(target_os = "macos", test))]
-fn decode_binary_cookies(buffer: &[u8]) -> Vec<Cookie> {
+fn decode_binary_cookies(buffer: &[u8]) -> Option<(Vec<Cookie>, usize)> {
     if buffer.len() < 8 {
-        return vec![];
+        return None;
     }
     if &buffer[0..4] != b"cook" {
-        return vec![];
+        return None;
     }
     let page_count = u32::from_be_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]) as usize;
     let mut cursor = 8;
     let mut page_sizes = Vec::new();
     for _ in 0..page_count {
         if cursor + 4 > buffer.len() {
-            return vec![];
+            return None;
         }
         let size = u32::from_be_bytes([
             buffer[cursor],
@@ -149,32 +164,35 @@ fn decode_binary_cookies(buffer: &[u8]) -> Vec<Cookie> {
     }
 
     let mut cookies = Vec::new();
+    let mut malformed = 0;
     for page_size in page_sizes {
         if cursor + page_size > buffer.len() {
-            break;
+            return None;
         }
         let page = &buffer[cursor..cursor + page_size];
-        cookies.extend(decode_page(page));
+        let (page_cookies, page_malformed) = decode_page(page)?;
+        cookies.extend(page_cookies);
+        malformed += page_malformed;
         cursor += page_size;
     }
-    cookies
+    Some((cookies, malformed))
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn decode_page(page: &[u8]) -> Vec<Cookie> {
-    if page.len() < 16 {
-        return vec![];
+fn decode_page(page: &[u8]) -> Option<(Vec<Cookie>, usize)> {
+    if page.len() < 8 {
+        return None;
     }
     let header = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
     if header != 0x00000100 {
-        return vec![];
+        return Some((vec![], 1));
     }
     let cookie_count = u32::from_le_bytes([page[4], page[5], page[6], page[7]]) as usize;
     let mut offsets = Vec::new();
     let mut cursor = 8;
     for _ in 0..cookie_count {
         if cursor + 4 > page.len() {
-            return vec![];
+            return None;
         }
         let offset = u32::from_le_bytes([
             page[cursor],
@@ -187,14 +205,14 @@ fn decode_page(page: &[u8]) -> Vec<Cookie> {
     }
 
     let mut cookies = Vec::new();
+    let mut malformed = 0;
     for offset in offsets {
-        if offset < page.len() {
-            if let Some(cookie) = decode_cookie(&page[offset..]) {
-                cookies.push(cookie);
-            }
+        match page.get(offset..).and_then(decode_cookie) {
+            Some(cookie) => cookies.push(cookie),
+            None => malformed += 1,
         }
     }
-    cookies
+    Some((cookies, malformed))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -222,7 +240,11 @@ fn decode_cookie(buf: &[u8]) -> Option<Cookie> {
     let raw_url = read_c_string(buf, url_offset, size);
     let name = read_c_string(buf, name_offset, size)?;
     let cookie_path = read_c_string(buf, path_offset, size).unwrap_or_else(|| "/".to_string());
-    let value = read_c_string(buf, value_offset, size).unwrap_or_default();
+    let value = if value_offset == 0 {
+        String::new()
+    } else {
+        read_c_string(buf, value_offset, size)?
+    };
 
     if name.is_empty() {
         return None;
@@ -313,12 +335,12 @@ mod tests {
 
     #[test]
     fn decode_empty_buffer() {
-        assert!(decode_binary_cookies(&[]).is_empty());
+        assert!(decode_binary_cookies(&[]).is_none());
     }
 
     #[test]
     fn decode_wrong_magic() {
-        assert!(decode_binary_cookies(b"nope1234").is_empty());
+        assert!(decode_binary_cookies(b"nope1234").is_none());
     }
 
     #[test]
@@ -388,7 +410,8 @@ mod tests {
         buf[page_size_offset..page_size_offset + 4].copy_from_slice(&page_size.to_be_bytes());
         buf.extend_from_slice(&page);
 
-        let cookies = decode_binary_cookies(&buf);
+        let (cookies, malformed) = decode_binary_cookies(&buf).unwrap();
+        assert_eq!(malformed, 0);
         assert_eq!(cookies.len(), 1);
         let c = &cookies[0];
         assert_eq!(c.name, "testcookie");
@@ -398,5 +421,12 @@ mod tests {
         assert_eq!(c.secure, Some(true));
         assert_eq!(c.http_only, Some(true));
         assert!(c.expires.is_some());
+
+        assert!(decode_binary_cookies(&buf[..buf.len() - 1]).is_none());
+        let value = buf.len() - value_str.len();
+        buf[value] = 0xff;
+        let (cookies, malformed) = decode_binary_cookies(&buf).unwrap();
+        assert!(cookies.is_empty());
+        assert_eq!(malformed, 1);
     }
 }

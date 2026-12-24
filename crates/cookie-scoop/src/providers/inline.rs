@@ -67,6 +67,7 @@ pub(crate) async fn read_inline(
 
     let mut cookies = Vec::new();
     let mut isolated = 0;
+    let mut malformed = 0;
     for record in parsed {
         let Some(name) = record
             .get("name")
@@ -84,7 +85,8 @@ pub(crate) async fn read_inline(
             isolated += 1;
             continue;
         }
-        let Ok(cookie) = serde_json::from_value::<Cookie>(record) else {
+        let Ok(cookie) = serde_json::from_value::<Cookie>(with_canonical_fields(record)) else {
+            malformed += 1;
             continue;
         };
         let domain = cookie.domain.as_deref().map(|d| d.to_string()).or_else(|| {
@@ -105,11 +107,16 @@ pub(crate) async fn read_inline(
         cookies.push(cookie);
     }
 
-    let warnings = if isolated == 0 {
+    let mut warnings = if isolated == 0 {
         vec![]
     } else {
         vec![format!("{isolated} inline cookie(s) with partition or container provenance were excluded because replay cannot preserve their isolation context.")]
     };
+    if malformed != 0 {
+        warnings.push(format!(
+            "{malformed} malformed inline cookie(s) were skipped."
+        ));
+    }
     (GetCookiesResult { cookies, warnings }, isolated != 0)
 }
 
@@ -122,6 +129,24 @@ fn try_parse_cookie_payload(input: &str) -> Option<Vec<Value>> {
         },
         _ => None,
     }
+}
+
+fn with_canonical_fields(mut record: Value) -> Value {
+    if let Some(expires) = record.get("expires").filter(|value| value.is_f64()) {
+        record["expires"] = expires
+            .as_f64()
+            .map(|seconds| seconds.floor() as i64)
+            .into();
+    }
+    if let Some(policy) = record.get("sameSite").and_then(Value::as_str) {
+        record["sameSite"] = match policy.to_ascii_lowercase().as_str() {
+            "strict" => "Strict".into(),
+            "lax" => "Lax".into(),
+            "none" | "no_restriction" => "None".into(),
+            _ => Value::Null,
+        };
+    }
+    record
 }
 
 fn has_unsupported_isolation(record: &Value) -> bool {
@@ -167,6 +192,33 @@ mod tests {
         let origins = vec!["https://example.com/".to_string()];
         let result = get_cookies_from_inline(&source, &origins, None).await;
         assert_eq!(result.cookies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reads_other_spellings_and_counts_malformed_cookies() {
+        let source = InlineSource {
+            source: "inline-json".to_string(),
+            payload: r#"[
+            {"name":"fraction","value":"1","domain":"example.com","expires":2500000000.75},
+            {"name":"lower","value":"2","domain":"example.com","sameSite":"lax"},
+            {"name":"exported","value":"3","domain":"example.com","sameSite":"unspecified"},
+            {"name":"malformed","value":4,"domain":"example.com"}
+        ]"#
+            .to_string(),
+        };
+        let origins = vec!["https://example.com/".to_string()];
+        let result = get_cookies_from_inline(&source, &origins, None).await;
+        assert_eq!(result.cookies.len(), 3, "{:?}", result.warnings);
+        assert_eq!(result.cookies[0].expires, Some(2_500_000_000));
+        assert_eq!(
+            result.cookies[1].same_site,
+            Some(crate::types::CookieSameSite::Lax)
+        );
+        assert_eq!(result.cookies[2].same_site, None);
+        assert_eq!(
+            result.warnings,
+            ["1 malformed inline cookie(s) were skipped."]
+        );
     }
 
     #[tokio::test]

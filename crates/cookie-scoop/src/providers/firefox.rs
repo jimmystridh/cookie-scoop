@@ -42,10 +42,13 @@ pub async fn get_cookies_from_firefox(
                 }
                 let profile = db.parent().and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned());
                 match read_firefox_database(&db, &hosts, options.include_expired.unwrap_or(false), names.as_ref(), profile) {
-                    Ok((cookies, isolated)) => {
+                    Ok((cookies, isolated, malformed)) => {
                         result.cookies.extend(dedupe_cookies(cookies));
                         if isolated != 0 {
                             result.warnings.push(format!("{isolated} Firefox cookie(s) with partition or container provenance were excluded."));
+                        }
+                        if malformed != 0 {
+                            result.warnings.push(format!("{malformed} malformed Firefox cookie row(s) were skipped."));
                         }
                     }
                     Err(error) => result.warnings.push(format!("Failed reading Firefox cookies: {error}")),
@@ -74,7 +77,7 @@ fn read_firefox_database(
     include_expired: bool,
     allowlist_names: Option<&HashSet<String>>,
     profile: Option<String>,
-) -> Result<(Vec<Cookie>, usize), Box<dyn std::error::Error>> {
+) -> Result<(Vec<Cookie>, usize, usize), Box<dyn std::error::Error>> {
     let temp = tempfile::Builder::new()
         .prefix("cookie-scoop-firefox-")
         .tempdir()?;
@@ -118,12 +121,13 @@ fn read_firefox_database(
     let mut rows = stmt.query(rusqlite::params_from_iter(expiry_parameter))?;
     let mut cookies = Vec::new();
     let mut isolated = 0;
-    while let Some(row) = rows.next()? {
+    let mut malformed = 0;
+    let mut read_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
         let name: String = row.get(0)?;
         if name.is_empty()
             || allowlist_names.is_some_and(|names| !names.is_empty() && !names.contains(&name))
         {
-            continue;
+            return Ok(None);
         }
         let host: String = row.get(2)?;
         let host_only = !host.starts_with('.');
@@ -131,14 +135,14 @@ fn read_firefox_database(
             .iter()
             .any(|requested| host_matches_cookie_scope(requested, &host, host_only))
         {
-            continue;
+            return Ok(None);
         }
         let attributes: Option<String> = row.get(8)?;
         let partitioned: Option<i64> = row.get(9)?;
         if attributes.is_some_and(|value| !value.trim().is_empty()) || partitioned.unwrap_or(0) != 0
         {
             isolated += 1;
-            continue;
+            return Ok(None);
         }
         let path: String = row.get(3)?;
         let expiry_seconds = row.get::<_, i64>(4)? / expiry_units_per_second;
@@ -149,7 +153,7 @@ fn read_firefox_database(
             _ => None,
         };
 
-        cookies.push(Cookie {
+        Ok(Some(Cookie {
             name,
             value: row.get(1)?,
             domain: Some(host.trim_start_matches('.').to_owned()),
@@ -172,9 +176,15 @@ fn read_firefox_database(
                 origin: None,
                 store_id: None,
             }),
-        });
+        }))
+    };
+    while let Some(row) = rows.next()? {
+        match read_row(row) {
+            Ok(found) => cookies.extend(found),
+            Err(_) => malformed += 1,
+        }
     }
-    Ok((cookies, isolated))
+    Ok((cookies, isolated, malformed))
 }
 
 fn resolve_firefox_databases(selector: super::ProfileSelector<'_>) -> Vec<PathBuf> {

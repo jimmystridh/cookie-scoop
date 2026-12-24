@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+
+- Request the browser's password or master key only when a matching cookie needs it. If the request fails, still return the cookies that need none and count the others in a warning. ([Late password requests](https://github.com/steipete/SweetCookieKit/pull/27))
+- Decrypt macOS `v11` cookies, which use another key than `v10` cookies. ([Versioned macOS cookies](https://github.com/steipete/sweet-cookie/pull/80))
+- Skip a malformed Chromium or Firefox row and count it in a warning, instead of losing every cookie in the database.
+- Report a database whose existing `-wal` file cannot be copied, instead of silently reading it without its newest cookies.
+- Warn when a Linux keyring answers without a password.
+- Refuse foreign and truncated Safari cookie files as a whole, count malformed records in a warning, and report a Safari store that macOS does not let the program open. ([Safari parser](https://github.com/steipete/SweetCookieKit/pull/11))
+- Accept inline cookies with a fractional `expires` or another spelling of `sameSite`, and count malformed ones in a warning.
+
 ### Changes for JSON consumers
 
 - `source.store_id` is now written as `source.storeId`, as sweet-cookie does. Both spellings are read.

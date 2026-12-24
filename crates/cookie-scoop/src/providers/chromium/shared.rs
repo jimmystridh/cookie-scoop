@@ -25,7 +25,7 @@ pub async fn get_cookies_from_chrome_sqlite_db(
     decrypt: DecryptFn,
     browser: BrowserName,
 ) -> GetCookiesResult {
-    read_database(
+    read_matching_rows(
         PathBuf::from(db_path),
         CookieSource {
             browser,
@@ -36,52 +36,115 @@ pub async fn get_cookies_from_chrome_sqlite_db(
         include_expired,
         origins,
         allowlist_names,
-        decrypt,
     )
+    .await
+    .decrypt(decrypt)
     .await
 }
 
-pub(crate) async fn read_database(
+/// The wanted cookies of one database, some of them still encrypted.
+#[derive(Default)]
+pub(crate) struct MatchingRows {
+    rows: Vec<(Cookie, Option<EncryptedValue>)>,
+    warnings: Vec<String>,
+}
+
+struct EncryptedValue {
+    bytes: Vec<u8>,
+    bound_host: Option<String>,
+}
+
+pub(crate) async fn read_matching_rows(
     db_path: PathBuf,
     source: CookieSource,
     include_expired: bool,
     origins: &[String],
     allowlist_names: Option<&HashSet<String>>,
-    decrypt: DecryptFn,
-) -> GetCookiesResult {
+) -> MatchingRows {
     let hosts: Vec<_> = origins
         .iter()
         .filter_map(|origin| extract_host(origin))
         .collect();
     if hosts.is_empty() {
-        return GetCookiesResult {
-            cookies: vec![],
-            warnings: vec![],
-        };
+        return MatchingRows::default();
     }
 
     let names = allowlist_names.cloned();
     let result = tokio::task::spawn_blocking(move || {
-        query_chromium_cookies(
-            &db_path,
-            &source,
-            include_expired,
-            &hosts,
-            names.as_ref(),
-            &decrypt,
-        )
+        query_chromium_cookies(&db_path, &source, include_expired, &hosts, names.as_ref())
     })
     .await;
     match result {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) => GetCookiesResult {
-            cookies: vec![],
+        Ok(Err(error)) => MatchingRows {
+            rows: vec![],
             warnings: vec![format!("Failed reading Chromium cookies: {error}")],
         },
-        Err(error) => GetCookiesResult {
-            cookies: vec![],
+        Err(error) => MatchingRows {
+            rows: vec![],
             warnings: vec![format!("Chromium cookie task failed: {error}")],
         },
+    }
+}
+
+impl MatchingRows {
+    pub(crate) fn encrypted_values(&self) -> impl Iterator<Item = &[u8]> {
+        self.rows
+            .iter()
+            .filter_map(|(_, encrypted)| encrypted.as_ref())
+            .map(|encrypted| encrypted.bytes.as_slice())
+    }
+
+    pub(crate) async fn decrypt(self, decrypt: DecryptFn) -> GetCookiesResult {
+        tokio::task::spawn_blocking(move || decrypt_rows(self, &decrypt))
+            .await
+            .unwrap_or_else(|error| GetCookiesResult {
+                cookies: vec![],
+                warnings: vec![format!("Chromium cookie task failed: {error}")],
+            })
+    }
+}
+
+fn decrypt_rows(matching: MatchingRows, decrypt: &DecryptFn) -> GetCookiesResult {
+    let mut cookies = Vec::new();
+    let mut warnings = matching.warnings;
+    let mut invalid_binding = 0;
+    let mut app_bound = 0;
+    let mut decrypt_failed = 0;
+    for (mut cookie, encrypted) in matching.rows {
+        if let Some(encrypted) = encrypted {
+            match decrypt(&encrypted.bytes, encrypted.bound_host.as_deref()) {
+                Ok(value) => cookie.value = value,
+                Err(error) => {
+                    if encrypted.bytes.starts_with(b"v20") {
+                        app_bound += 1;
+                    } else if error == DecryptError::HostBinding {
+                        invalid_binding += 1;
+                    } else {
+                        decrypt_failed += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        cookies.push(cookie);
+    }
+    if invalid_binding != 0 {
+        warnings.push(format!(
+            "{invalid_binding} Chromium cookie(s) failed host binding verification."
+        ));
+    }
+    if app_bound != 0 {
+        warnings.push(format!("{app_bound} Chromium cookie(s) use v20 App-Bound Encryption and could not be decrypted."));
+    }
+    if decrypt_failed != 0 {
+        warnings.push(format!(
+            "{decrypt_failed} Chromium cookie(s) could not be decrypted."
+        ));
+    }
+    GetCookiesResult {
+        cookies: dedupe_cookies(cookies),
+        warnings,
     }
 }
 
@@ -91,8 +154,7 @@ fn query_chromium_cookies(
     include_expired: bool,
     hosts: &[String],
     allowlist_names: Option<&HashSet<String>>,
-    decrypt: &DecryptFn,
-) -> Result<GetCookiesResult, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<MatchingRows, Box<dyn std::error::Error + Send + Sync>> {
     let temp = tempfile::Builder::new()
         .prefix("cookie-scoop-chrome-")
         .tempdir()?;
@@ -118,19 +180,17 @@ fn query_chromium_cookies(
         .as_secs() as i64;
 
     let mut rows = stmt.query([])?;
-    let mut cookies = Vec::new();
+    let mut matching = Vec::new();
     let mut warnings = Vec::new();
     let mut partitioned = 0;
-    let mut invalid_binding = 0;
-    let mut app_bound = 0;
-    let mut decrypt_failed = 0;
+    let mut malformed = 0;
     let mut unsupported_type = false;
-    while let Some(row) = rows.next()? {
+    let mut read_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
         let name: String = row.get(0)?;
         if name.is_empty()
             || allowlist_names.is_some_and(|names| !names.is_empty() && !names.contains(&name))
         {
-            continue;
+            return Ok(None);
         }
 
         let host: String = row.get(2)?;
@@ -139,46 +199,36 @@ fn query_chromium_cookies(
             .iter()
             .any(|requested| host_matches_cookie_scope(requested, &host, host_only))
         {
-            continue;
+            return Ok(None);
         }
         if row
             .get::<_, Option<String>>(9)?
             .is_some_and(|key| !key.trim().is_empty())
         {
             partitioned += 1;
-            continue;
+            return Ok(None);
         }
 
         let expires = normalize_expiration(row.get(4)?);
         if !include_expired && expires.is_some_and(|expiry| expiry < now) {
-            continue;
+            return Ok(None);
         }
 
         let value: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-        let value = if value.is_empty() {
-            let encrypted = match row.get_ref(6)? {
-                ValueRef::Blob(encrypted) if !encrypted.is_empty() => encrypted,
-                ValueRef::Blob(_) | ValueRef::Null => continue,
+        let encrypted = if value.is_empty() {
+            match row.get_ref(6)? {
+                ValueRef::Blob(encrypted) if !encrypted.is_empty() => Some(EncryptedValue {
+                    bytes: encrypted.to_vec(),
+                    bound_host: verify_binding.then(|| host.clone()),
+                }),
+                ValueRef::Blob(_) | ValueRef::Null => return Ok(None),
                 _ => {
                     unsupported_type = true;
-                    continue;
-                }
-            };
-            match decrypt(encrypted, verify_binding.then_some(host.as_str())) {
-                Ok(value) => value,
-                Err(error) => {
-                    if encrypted.starts_with(b"v20") {
-                        app_bound += 1;
-                    } else if error == DecryptError::HostBinding {
-                        invalid_binding += 1;
-                    } else {
-                        decrypt_failed += 1;
-                    }
-                    continue;
+                    return Ok(None);
                 }
             }
         } else {
-            value
+            None
         };
 
         let same_site = match row.get::<_, Option<i32>>(5)? {
@@ -188,7 +238,7 @@ fn query_chromium_cookies(
             _ => None,
         };
         let path: String = row.get(3)?;
-        cookies.push(Cookie {
+        let cookie = Cookie {
             name,
             value,
             domain: Some(host.trim_start_matches('.').to_owned()),
@@ -204,31 +254,30 @@ fn query_chromium_cookies(
             http_only: Some(row.get::<_, i32>(8)? != 0),
             same_site,
             source: Some(source.clone()),
-        });
+        };
+        Ok(Some((cookie, encrypted)))
+    };
+    while let Some(row) = rows.next()? {
+        match read_row(row) {
+            Ok(found) => matching.extend(found),
+            Err(_) => malformed += 1,
+        }
     }
     if partitioned != 0 {
         warnings.push(format!(
             "{partitioned} partitioned Chromium cookie(s) were excluded."
         ));
     }
-    if invalid_binding != 0 {
+    if malformed != 0 {
         warnings.push(format!(
-            "{invalid_binding} Chromium cookie(s) failed host binding verification."
-        ));
-    }
-    if app_bound != 0 {
-        warnings.push(format!("{app_bound} Chromium cookie(s) use v20 App-Bound Encryption and could not be decrypted."));
-    }
-    if decrypt_failed != 0 {
-        warnings.push(format!(
-            "{decrypt_failed} Chromium cookie(s) could not be decrypted."
+            "{malformed} malformed Chromium cookie row(s) were skipped."
         ));
     }
     if unsupported_type {
         warnings.push("Chromium cookie encrypted_value is in an unsupported type.".to_owned());
     }
-    Ok(GetCookiesResult {
-        cookies: dedupe_cookies(cookies),
+    Ok(MatchingRows {
+        rows: matching,
         warnings,
     })
 }

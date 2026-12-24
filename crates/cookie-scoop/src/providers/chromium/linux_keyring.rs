@@ -77,7 +77,7 @@ pub(crate) async fn read_linux_safe_storage_password(
             Some(timeout_ms),
         )
         .await;
-        if res.code == 0 {
+        if res.code == 0 && !res.stdout.trim().is_empty() {
             return (res.stdout.trim().to_string(), warnings);
         }
         warnings.push(
@@ -107,7 +107,11 @@ pub(crate) async fn read_linux_safe_storage_password(
     )
     .await;
 
-    if password_res.code != 0 {
+    let password = password_res.stdout.trim();
+    if password_res.code != 0
+        || password.is_empty()
+        || password.to_lowercase().starts_with("failed to read")
+    {
         warnings.push(
             "Failed to read Linux keyring via kwallet-query; v11 cookies may be unavailable."
                 .to_string(),
@@ -115,15 +119,7 @@ pub(crate) async fn read_linux_safe_storage_password(
         return (String::new(), warnings);
     }
 
-    if password_res
-        .stdout
-        .to_lowercase()
-        .starts_with("failed to read")
-    {
-        return (String::new(), warnings);
-    }
-
-    (password_res.stdout.trim().to_string(), warnings)
+    (password.to_string(), warnings)
 }
 
 fn parse_linux_keyring_backend() -> Option<LinuxKeyringBackend> {

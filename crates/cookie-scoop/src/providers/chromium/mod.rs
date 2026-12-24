@@ -126,27 +126,29 @@ pub(crate) async fn get_cookies_from_chromium(
                     .or_else(|| infer_target(&database.path))
                     .unwrap_or(options.target)
             };
-            let decrypt =
-                platform_decrypter(target, &database, options.timeout_ms, &mut result.warnings)
-                    .await;
-            let Some(decrypt) = decrypt else {
-                continue;
-            };
             let source = CookieSource {
                 browser: target.browser_name(),
-                profile: database.profile,
+                profile: database.profile.clone(),
                 origin: None,
                 store_id: preserve_store.then(|| identity.to_string_lossy().into_owned()),
             };
-            let profile_result = shared::read_database(
-                database.path,
+            let rows = shared::read_matching_rows(
+                database.path.clone(),
                 source,
                 options.include_expired,
                 origins,
                 allowlist_names,
-                decrypt,
             )
             .await;
+            let decrypt = platform_decrypter(
+                target,
+                &database,
+                options.timeout_ms,
+                rows.encrypted_values().any(crypto::needs_stored_key),
+                &mut result.warnings,
+            )
+            .await;
+            let profile_result = rows.decrypt(decrypt).await;
             result.cookies.extend(profile_result.cookies);
             result.warnings.extend(profile_result.warnings);
         }
@@ -187,38 +189,45 @@ async fn platform_decrypter(
     target: ChromiumTarget,
     _database: &paths::ChromiumDatabase,
     timeout_ms: Option<u64>,
+    needs_stored_key: bool,
     warnings: &mut Vec<String>,
-) -> Option<DecryptFn> {
-    use crypto::{decrypt_chromium_aes128_cbc, derive_aes128_cbc_key};
+) -> DecryptFn {
+    use crypto::{decrypt_chromium_aes128_cbc, derive_aes128_cbc_key, derive_macos_v11_key};
 
-    let label = format!("{} Safe Storage", target.label());
-    let mut services = vec![label.as_str()];
-    if target == ChromiumTarget::Edge {
-        services.push("Microsoft Edge");
-    }
-    let key = match keychain::read_keychain_generic_password_first(
-        target.label(),
-        &services,
-        timeout_ms.unwrap_or(3_000),
-        &label,
-    )
-    .await
-    {
-        Ok(password) if !password.is_empty() => derive_aes128_cbc_key(&password, 1003),
-        Ok(_) => {
-            warnings.push(format!(
+    let mut keys = vec![];
+    let mut v11_keys = vec![];
+    if needs_stored_key {
+        let label = format!("{} Safe Storage", target.label());
+        let mut services = vec![label.as_str()];
+        if target == ChromiumTarget::Edge {
+            services.push("Microsoft Edge");
+        }
+        match keychain::read_keychain_generic_password_first(
+            target.label(),
+            &services,
+            timeout_ms.unwrap_or(3_000),
+            &label,
+        )
+        .await
+        {
+            Ok(password) if !password.is_empty() => {
+                keys.push(derive_aes128_cbc_key(&password, 1003));
+                v11_keys.push(derive_macos_v11_key(&password, 1003));
+            }
+            Ok(_) => warnings.push(format!(
                 "macOS Keychain returned an empty {label} password."
-            ));
-            return None;
+            )),
+            Err(error) => warnings.push(error),
         }
-        Err(error) => {
-            warnings.push(error);
-            return None;
-        }
-    };
-    Some(Box::new(move |encrypted, host| {
-        decrypt_chromium_aes128_cbc(encrypted, std::slice::from_ref(&key), host, true)
-    }))
+    }
+    Box::new(move |encrypted, host| {
+        let keys = if encrypted.starts_with(b"v11") {
+            &v11_keys
+        } else {
+            &keys
+        };
+        decrypt_chromium_aes128_cbc(encrypted, keys, host, true)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -226,24 +235,28 @@ async fn platform_decrypter(
     target: ChromiumTarget,
     _database: &paths::ChromiumDatabase,
     timeout_ms: Option<u64>,
+    needs_stored_key: bool,
     warnings: &mut Vec<String>,
-) -> Option<DecryptFn> {
+) -> DecryptFn {
     use crypto::{decrypt_chromium_aes128_cbc, derive_aes128_cbc_key, DecryptError};
 
-    let (password, keyring_warnings) =
-        linux_keyring::read_linux_safe_storage_password(target, None, timeout_ms).await;
-    warnings.extend(keyring_warnings);
     let empty_key = derive_aes128_cbc_key("", 1);
-    let v10_keys = [derive_aes128_cbc_key("peanuts", 1), empty_key.clone()];
-    let v11_keys = [derive_aes128_cbc_key(&password, 1), empty_key];
-    Some(Box::new(move |encrypted, host| {
+    let v10_keys = vec![derive_aes128_cbc_key("peanuts", 1), empty_key.clone()];
+    let mut v11_keys = vec![empty_key];
+    if needs_stored_key {
+        let (password, keyring_warnings) =
+            linux_keyring::read_linux_safe_storage_password(target, None, timeout_ms).await;
+        warnings.extend(keyring_warnings);
+        v11_keys.insert(0, derive_aes128_cbc_key(&password, 1));
+    }
+    Box::new(move |encrypted, host| {
         let keys = match encrypted.get(..3) {
             Some(b"v10") => &v10_keys,
             Some(b"v11") => &v11_keys,
             _ => return Err(DecryptError::InvalidCiphertext),
         };
         decrypt_chromium_aes128_cbc(encrypted, keys, host, false)
-    }))
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -251,27 +264,26 @@ async fn platform_decrypter(
     target: ChromiumTarget,
     database: &paths::ChromiumDatabase,
     timeout_ms: Option<u64>,
+    needs_stored_key: bool,
     warnings: &mut Vec<String>,
-) -> Option<DecryptFn> {
-    let Some(user_data_dir) = &database.user_data_dir else {
-        warnings.push(format!("{} user data directory not found.", target.label()));
-        return None;
-    };
-    match windows_master_key::read_windows_chromium_master_key(
-        user_data_dir,
-        target.label(),
-        timeout_ms,
-    )
-    .await
-    {
-        Ok(key) => Some(Box::new(move |encrypted, host| {
-            crypto::decrypt_chromium_aes256_gcm(encrypted, &key, host)
-        })),
-        Err(error) => {
-            warnings.push(error);
-            None
+) -> DecryptFn {
+    let mut key = vec![];
+    if needs_stored_key {
+        match &database.user_data_dir {
+            Some(user_data_dir) => match windows_master_key::read_windows_chromium_master_key(
+                user_data_dir,
+                target.label(),
+                timeout_ms,
+            )
+            .await
+            {
+                Ok(master_key) => key = master_key,
+                Err(error) => warnings.push(error),
+            },
+            None => warnings.push(format!("{} user data directory not found.", target.label())),
         }
     }
+    Box::new(move |encrypted, host| crypto::decrypt_chromium_aes256_gcm(encrypted, &key, host))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -279,7 +291,8 @@ async fn platform_decrypter(
     _target: ChromiumTarget,
     _database: &paths::ChromiumDatabase,
     _timeout_ms: Option<u64>,
+    _needs_stored_key: bool,
     _warnings: &mut Vec<String>,
-) -> Option<DecryptFn> {
-    None
+) -> DecryptFn {
+    Box::new(|_, _| Err(crypto::DecryptError::InvalidCiphertext))
 }

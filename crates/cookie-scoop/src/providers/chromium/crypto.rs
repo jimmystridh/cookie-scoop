@@ -25,9 +25,28 @@ impl std::error::Error for DecryptError {}
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
 pub fn derive_aes128_cbc_key(password: &str, iterations: u32) -> Vec<u8> {
+    derive_salted_aes128_cbc_key(password, b"saltysalt", iterations)
+}
+
+/// macOS `v11` values, which Chrome writes in non-default user data directories, use another salt.
+#[cfg(target_os = "macos")]
+pub(crate) fn derive_macos_v11_key(password: &str, iterations: u32) -> Vec<u8> {
+    derive_salted_aes128_cbc_key(password, b"pepper", iterations)
+}
+
+fn derive_salted_aes128_cbc_key(password: &str, salt: &[u8], iterations: u32) -> Vec<u8> {
     let mut key = vec![0u8; 16];
-    pbkdf2_hmac::<Sha1>(password.as_bytes(), b"saltysalt", iterations, &mut key);
+    pbkdf2_hmac::<Sha1>(password.as_bytes(), salt, iterations, &mut key);
     key
+}
+
+/// Whether decrypting this value takes the password or key that the operating system guards.
+pub(crate) fn needs_stored_key(encrypted_value: &[u8]) -> bool {
+    match encrypted_value.get(..3) {
+        Some(b"v20") | None => false,
+        Some(prefix) if cfg!(target_os = "linux") => prefix == b"v11",
+        Some(prefix) => is_version_prefix(prefix),
+    }
 }
 
 pub fn decrypt_chromium_aes128_cbc(

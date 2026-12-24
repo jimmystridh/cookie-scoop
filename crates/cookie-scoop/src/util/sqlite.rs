@@ -20,7 +20,12 @@ pub(crate) fn copy_database(source: &Path, destination: &Path) -> std::io::Resul
         sidecar.push(suffix);
         let mut target = destination.as_os_str().to_owned();
         target.push(suffix);
-        let _ = std::fs::copy(sidecar, target);
+        match std::fs::copy(sidecar, target) {
+            Err(error) if suffix == "-wal" && error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error);
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -57,4 +62,20 @@ fn balanced_or(clauses: &[String]) -> String {
     }
     let (left, right) = clauses.split_at(clauses.len() / 2);
     format!("({} OR {})", balanced_or(left), balanced_or(right))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_ahead_log_that_cannot_be_copied_is_an_error() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("Cookies");
+        std::fs::write(&source, "").unwrap();
+        assert!(copy_database(&source, &scratch.path().join("first")).is_ok());
+
+        std::fs::create_dir(scratch.path().join("Cookies-wal")).unwrap();
+        assert!(copy_database(&source, &scratch.path().join("second")).is_err());
+    }
 }
