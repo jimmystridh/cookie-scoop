@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "cookie-scoop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "cookie-scoop-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "cookie-scoop",

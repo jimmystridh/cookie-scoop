@@ -20,7 +20,7 @@ This is a Rust reimplementation of the concepts from [@steipete/sweet-cookie](ht
 
 ```toml
 [dependencies]
-cookie-scoop = "0.2"
+cookie-scoop = "0.3"
 tokio = { version = "1", features = ["full"] }
 ```
 
