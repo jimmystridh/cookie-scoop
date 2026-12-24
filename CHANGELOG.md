@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changes for JSON consumers
+
+- `source.store_id` is now written as `source.storeId`, as sweet-cookie does. Both spellings are read.
+
 ## 0.2.0
 
 ### Fixed

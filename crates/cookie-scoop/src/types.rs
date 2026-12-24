@@ -69,7 +69,11 @@ pub struct CookieSource {
     pub profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "storeId",
+        alias = "store_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub store_id: Option<String>,
 }
 
@@ -310,4 +314,23 @@ pub(crate) fn dedupe_cookies(cookies: Vec<Cookie>) -> Vec<Cookie> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_store_id_in_camel_case_and_reads_both_spellings() {
+        for name in ["storeId", "store_id"] {
+            let source: CookieSource =
+                serde_json::from_str(&format!(r#"{{"browser":"chrome","{name}":"profile"}}"#))
+                    .unwrap();
+            assert_eq!(source.store_id.as_deref(), Some("profile"), "{name}");
+            assert_eq!(
+                serde_json::to_string(&source).unwrap(),
+                r#"{"browser":"chrome","storeId":"profile"}"#
+            );
+        }
+    }
 }
